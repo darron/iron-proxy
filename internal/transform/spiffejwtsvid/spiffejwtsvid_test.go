@@ -482,7 +482,7 @@ func TestCachePrunesExpiredEntries(t *testing.T) {
 	f.byUID["uid-a"] = []SVID{{Token: "tok-a2", SPIFFEID: "spiffe://cluster.local/sandbox/kata/a", IssuedAt: clock, ExpiresAt: clock.Add(5 * time.Minute)}}
 	run(t, tr, transform.ModeMITM, request("executor.mcp.local", "10.0.0.1:1", nil))
 	require.Len(t, tr.cache, 1)
-	_, ok := tr.cache[cacheKey{"uid-a", "executor"}]
+	_, ok := tr.cache[cacheKey{"pod:uid-a", "executor"}]
 	require.True(t, ok)
 }
 

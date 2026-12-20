@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +66,30 @@ type config struct {
 	Wait       time.Duration `yaml:"wait,omitempty"`
 	Kubernetes kubeConfig    `yaml:"kubernetes"`
 	Routes     []routeConfig `yaml:"routes"`
+	Relay      *relayConfig  `yaml:"relay,omitempty"`
+}
+
+// relayConfig handles requests that arrived on iron-proxy's trusted relay
+// listener, where a gateway (not the source IP) asserts who the workload is.
+// IDPattern must match the whole asserted identity and capture exactly one
+// group; the SVID is fetched for selector SelectorType:SelectorPrefix+group.
+type relayConfig struct {
+	IDPattern      string            `yaml:"id_pattern"`
+	SelectorType   string            `yaml:"selector_type"`
+	SelectorPrefix string            `yaml:"selector_prefix"`
+	Source         relaySourceConfig `yaml:"source"`
+}
+
+type relaySourceConfig struct {
+	Namespaces    []string `yaml:"namespaces"`
+	LabelSelector string   `yaml:"label_selector"`
+}
+
+type relay struct {
+	re             *regexp.Regexp
+	selectorType   string
+	selectorPrefix string
+	source         PodResolver
 }
 
 // routeConfig binds a set of destinations to one JWT audience, so a token
@@ -120,6 +145,7 @@ type Transform struct {
 	observe      bool
 	wait         time.Duration
 	pollInterval time.Duration
+	relay        *relay
 	pods         PodResolver
 	fetcher      SVIDFetcher
 	now          func() time.Time
@@ -152,6 +178,18 @@ func factory(cfg yaml.Node, logger *slog.Logger) (transform.Transformer, error) 
 	if err != nil {
 		_ = pods.Close()
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if tr.relay != nil {
+		kc := c.Kubernetes
+		kc.Namespaces = c.Relay.Source.Namespaces
+		kc.LabelSelector = c.Relay.Source.LabelSelector
+		src, err := newKubePodResolver(kc)
+		if err != nil {
+			_ = fetcher.Close()
+			_ = pods.Close()
+			return nil, fmt.Errorf("%s: relay.source: %w", name, err)
+		}
+		tr.relay.source = src
 	}
 	tr.pods = pods
 	tr.fetcher = fetcher
@@ -205,6 +243,26 @@ func newFromConfig(c config, logger *slog.Logger, pods PodResolver, fetcher SVID
 	if c.Wait < 0 || c.Wait > 15*time.Second {
 		return nil, fmt.Errorf("%s: \"wait\" must be between 0 and 15s", name)
 	}
+	var rl *relay
+	if c.Relay != nil {
+		if !strings.HasPrefix(c.Relay.IDPattern, "^") || !strings.HasSuffix(c.Relay.IDPattern, "$") {
+			return nil, fmt.Errorf("%s: relay.id_pattern must be anchored with ^ and $", name)
+		}
+		re, err := regexp.Compile(c.Relay.IDPattern)
+		if err != nil {
+			return nil, fmt.Errorf("%s: relay.id_pattern: %w", name, err)
+		}
+		if re.NumSubexp() != 1 {
+			return nil, fmt.Errorf("%s: relay.id_pattern must capture exactly one group", name)
+		}
+		if c.Relay.SelectorType == "" || strings.Contains(c.Relay.SelectorType, ":") {
+			return nil, fmt.Errorf("%s: relay.selector_type is required and must not contain ':'", name)
+		}
+		if len(c.Relay.Source.Namespaces) == 0 || c.Relay.Source.LabelSelector == "" {
+			return nil, fmt.Errorf("%s: relay.source needs namespaces and a label_selector naming the gateway pods", name)
+		}
+		rl = &relay{re: re, selectorType: c.Relay.SelectorType, selectorPrefix: c.Relay.SelectorPrefix}
+	}
 	return &Transform{
 		routes:       routes,
 		header:       header,
@@ -213,6 +271,7 @@ func newFromConfig(c config, logger *slog.Logger, pods PodResolver, fetcher SVID
 		observe:      observe,
 		wait:         c.Wait,
 		pollInterval: defaultPollInterval,
+		relay:        rl,
 		pods:         pods,
 		fetcher:      fetcher,
 		now:          time.Now,
@@ -235,6 +294,13 @@ func (t *Transform) Close() error {
 	if c, ok := t.pods.(io.Closer); ok {
 		if err := c.Close(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if t.relay != nil {
+		if c, ok := t.relay.source.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -273,6 +339,10 @@ func (t *Transform) TransformRequest(ctx context.Context, tctx *transform.Transf
 		return t.unidentified(tctx, "mitm_required")
 	}
 
+	if peer, relayed := transform.RelayPeer(ctx); relayed {
+		return t.relayIdentity(ctx, tctx, req, audience, peer)
+	}
+
 	ip, err := sourceIP(req.RemoteAddr)
 	if err != nil {
 		return t.unidentified(tctx, "bad_remote_addr")
@@ -288,7 +358,7 @@ func (t *Transform) TransformRequest(ctx context.Context, tctx *transform.Transf
 		return t.unidentified(tctx, "pod_lookup_failed")
 	}
 
-	svid, err := t.svidWithWait(ctx, pod.UID, audience)
+	svid, err := t.svidWithWait(ctx, "pod:"+pod.UID, &types.Selector{Type: "k8s", Value: "pod-uid:" + pod.UID}, audience)
 	if err != nil {
 		t.logger.Warn("spiffe_jwt_svid: no svid", slog.String("pod_uid", pod.UID), slog.String("error", err.Error()))
 		return t.unidentified(tctx, "svid_unavailable")
@@ -298,6 +368,41 @@ func (t *Transform) TransformRequest(ctx context.Context, tctx *transform.Transf
 	tctx.Annotate("spiffe_id", svid.SPIFFEID)
 	tctx.Annotate("pod", pod.Namespace+"/"+pod.Name)
 	tctx.Annotate("pod_uid", pod.UID)
+	tctx.Annotate("audience", audience)
+	tctx.Annotate("injected", []string{"header:" + t.header})
+	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
+func (t *Transform) relayIdentity(ctx context.Context, tctx *transform.TransformContext, req *http.Request, audience, peer string) (*transform.TransformResult, error) {
+	if t.relay == nil {
+		return t.unidentified(tctx, "relay_not_configured")
+	}
+	ip, err := sourceIP(req.RemoteAddr)
+	if err != nil {
+		return t.unidentified(tctx, "bad_remote_addr")
+	}
+	if t.relay.source == nil {
+		return t.unidentified(tctx, "relay_source_untrusted")
+	}
+	if _, err := t.relay.source.Resolve(ctx, ip); err != nil {
+		if !errors.Is(err, ErrNoPod) && !errors.Is(err, ErrAmbiguousPod) {
+			t.logger.Warn("spiffe_jwt_svid: relay source lookup failed", slog.String("error", err.Error()))
+		}
+		return t.unidentified(tctx, "relay_source_untrusted")
+	}
+	m := t.relay.re.FindStringSubmatch(peer)
+	if m == nil || m[1] == "" {
+		return t.unidentified(tctx, "relay_peer_mismatch")
+	}
+	sel := &types.Selector{Type: t.relay.selectorType, Value: t.relay.selectorPrefix + m[1]}
+	svid, err := t.svidWithWait(ctx, "relay:"+sel.Type+":"+sel.Value, sel, audience)
+	if err != nil {
+		t.logger.Warn("spiffe_jwt_svid: no svid for relayed peer", slog.String("peer", peer), slog.String("error", err.Error()))
+		return t.unidentified(tctx, "svid_unavailable")
+	}
+	req.Header.Set(t.header, "Bearer "+svid.Token)
+	tctx.Annotate("spiffe_id", svid.SPIFFEID)
+	tctx.Annotate("relay_peer", peer)
 	tctx.Annotate("audience", audience)
 	tctx.Annotate("injected", []string{"header:" + t.header})
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
@@ -316,13 +421,13 @@ func (t *Transform) TransformResponse(_ context.Context, _ *transform.TransformC
 // entry still propagating to the local agent). One overall deadline bounds the
 // first fetch, every retry RPC, and every sleep; client cancellation ends it
 // immediately; non-PermissionDenied errors return at once.
-func (t *Transform) svidWithWait(ctx context.Context, podUID, audience string) (SVID, error) {
+func (t *Transform) svidWithWait(ctx context.Context, subject string, sel *types.Selector, audience string) (SVID, error) {
 	if t.wait <= 0 {
-		return t.svidFor(ctx, podUID, audience)
+		return t.svidFor(ctx, subject, sel, audience)
 	}
 	fctx, cancel := context.WithTimeout(ctx, t.wait)
 	defer cancel()
-	svid, err := t.svidFor(fctx, podUID, audience)
+	svid, err := t.svidFor(fctx, subject, sel, audience)
 	interval := t.pollInterval
 	if interval <= 0 {
 		interval = defaultPollInterval
@@ -333,7 +438,7 @@ func (t *Transform) svidWithWait(ctx context.Context, podUID, audience string) (
 		case <-fctx.Done():
 			timer.Stop()
 		case <-timer.C:
-			svid, err = t.svidFor(fctx, podUID, audience)
+			svid, err = t.svidFor(fctx, subject, sel, audience)
 		}
 	}
 	return svid, err
@@ -349,15 +454,17 @@ func (t *Transform) audienceFor(req *http.Request) (string, bool) {
 	return "", false
 }
 
-type cacheKey struct{ podUID, audience string }
+// cacheKey identifies a cached SVID: the workload subject ("pod:<uid>" or
+// "relay:<selector>") and the audience it was minted for.
+type cacheKey struct{ subject, audience string }
 
 // svidFor returns a cached SVID until half its lifetime has passed, then
-// fetches a fresh one (coalesced per podUID+audience via singleflight). A
+// fetches a fresh one (coalesced per subject+audience via singleflight). A
 // fetch failure evicts the cache entry, so deleting the registration entry
 // stops injection at the next refresh at the latest.
-func (t *Transform) svidFor(ctx context.Context, podUID, audience string) (SVID, error) {
+func (t *Transform) svidFor(ctx context.Context, subject string, selector *types.Selector, audience string) (SVID, error) {
 	now := t.now()
-	key := cacheKey{podUID, audience}
+	key := cacheKey{subject, audience}
 	t.mu.Lock()
 	cached, ok := t.cache[key]
 	t.mu.Unlock()
@@ -369,7 +476,7 @@ func (t *Transform) svidFor(ctx context.Context, podUID, audience string) (SVID,
 		svid SVID
 		err  error
 	}
-	sfKey := podUID + "\x00" + audience
+	sfKey := subject + "\x00" + audience
 	fetchTimeout := defaultFetchTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 && rem < fetchTimeout {
@@ -379,7 +486,7 @@ func (t *Transform) svidFor(ctx context.Context, podUID, audience string) (SVID,
 	ch := t.sf.DoChan(sfKey, func() (any, error) {
 		fctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 		defer cancel()
-		svids, err := t.fetcher.FetchJWTSVIDs(fctx, audience, []*types.Selector{{Type: "k8s", Value: "pod-uid:" + podUID}})
+		svids, err := t.fetcher.FetchJWTSVIDs(fctx, audience, []*types.Selector{selector})
 		if err == nil {
 			ts := t.now()
 			var svid SVID
